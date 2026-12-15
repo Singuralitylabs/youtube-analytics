@@ -346,6 +346,19 @@ class BuilderWeeklyLogicTest(unittest.TestCase):
             ["late"], "2026-10-12", "2026-10-13", bundle
         )
 
+    def test_new_videos_window_end_only_for_latest_week(self) -> None:
+        # Wed 2026-10-14: latest completed week ends Sun 10-11 -> extend to Tue 10-13.
+        today = date(2026, 10, 14)
+        self.assertEqual(
+            builder._new_videos_window_end(date(2026, 10, 11), today),
+            date(2026, 10, 13),
+        )
+        # Manual re-run of an older week is not extended.
+        self.assertEqual(
+            builder._new_videos_window_end(date(2026, 10, 4), today),
+            date(2026, 10, 4),
+        )
+
     def test_backfill_missing_meta(self) -> None:
         meta: dict = {"known": {"title": "k"}}
         bundle: dict = {"warnings": []}

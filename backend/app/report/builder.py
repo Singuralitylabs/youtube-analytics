@@ -20,7 +20,6 @@ Design notes that mirror ``docs/analysis-playbook.md``:
 from __future__ import annotations
 
 import sys
-from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -39,6 +38,7 @@ from app.report.retry import (
     with_retry,
 )
 from app.report.weeks import (
+    _JST,
     analytics_may_include_unfinalized,
     is_most_recent_completed_week,
     jst_range_to_analytics_dates,
@@ -51,7 +51,6 @@ from config.settings import get_settings
 # credential problems raised by load_credentials (expired/revoked token, missing
 # token file). Treat all of these as "this section is unavailable" rather than
 # letting a dead token abort the whole report.
-_JST = ZoneInfo("Asia/Tokyo")
 _OAUTH_ERRORS = (AnalyticsHttpError, GoogleAuthError, FileNotFoundError)
 
 # How many videos to pull per ranking call (covers Top10 tables + split matrix).
@@ -810,7 +809,7 @@ def build_weekly_bundle(
 
     # Include videos published after the target week up to the day before the
     # run (JST), so a Monday upload is not missed by a Wednesday run.
-    window_end = max(week_end, datetime.now(_JST).date() - timedelta(days=1))
+    window_end = _new_videos_window_end(week_end, datetime.now(_JST).date())
     bundle["meta"]["new_videos_window_end"] = window_end.isoformat()
     bundle["new_videos"] = _new_videos_in_week(
         videos_meta,
@@ -1037,6 +1036,14 @@ def _hydrate_weekly_ranking(
             }
         )
     return result
+
+
+def _new_videos_window_end(week_end: date, today: date) -> date:
+    """Last publish date counted as "new": extended to yesterday (JST) only for
+    the most recent completed week; manual re-runs of past weeks stay in-week."""
+    if is_most_recent_completed_week(week_end, today):
+        return max(week_end, today - timedelta(days=1))
+    return week_end
 
 
 def _new_videos_in_week(
