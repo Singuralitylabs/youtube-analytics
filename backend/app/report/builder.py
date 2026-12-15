@@ -20,6 +20,7 @@ Design notes that mirror ``docs/analysis-playbook.md``:
 from __future__ import annotations
 
 import sys
+from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -50,6 +51,7 @@ from config.settings import get_settings
 # credential problems raised by load_credentials (expired/revoked token, missing
 # token file). Treat all of these as "this section is unavailable" rather than
 # letting a dead token abort the whole report.
+_JST = ZoneInfo("Asia/Tokyo")
 _OAUTH_ERRORS = (AnalyticsHttpError, GoogleAuthError, FileNotFoundError)
 
 # How many videos to pull per ranking call (covers Top10 tables + split matrix).
@@ -322,6 +324,42 @@ def _build_videos_meta(
         meta[v["video_id"]] = {**v, "engagement_pct": engagement}
     _log(f"動画メタ {len(meta)} 件")
     return meta
+
+
+def _backfill_missing_meta(
+    video_ids: list[str],
+    videos_meta: dict[str, dict[str, Any]],
+    bundle: dict[str, Any],
+) -> None:
+    """Fetch Data API metadata for IDs Analytics returned but the uploads list lacked.
+
+    Videos can be absent from the uploads playlist listing (e.g. just-published
+    or since-deleted ones) while still having Analytics rows; without this the
+    ranking rows render with an empty title / publish date.
+    """
+    missing = [v for v in dict.fromkeys(video_ids) if v and v not in videos_meta]
+    if not missing:
+        return
+    try:
+        videos = _call_api(
+            f"get_videos(backfill {len(missing)} ids)",
+            lambda: youtube_data_client.get_videos(missing),
+        )
+    except Exception as err:  # noqa: BLE001 - degrade; never abort the report.
+        bundle["warnings"].append(f"動画メタ補完失敗: {err}")
+        return
+    for v in videos:
+        engagement = _pct(
+            v.get("like_count", 0) + v.get("comment_count", 0),
+            v.get("view_count", 0),
+        )
+        videos_meta[v["video_id"]] = {**v, "engagement_pct": engagement}
+    unresolved = [v for v in missing if v not in videos_meta]
+    if unresolved:
+        bundle["warnings"].append(
+            "動画メタを取得できない動画ID（削除済み・非公開の可能性）: "
+            + ", ".join(unresolved)
+        )
 
 
 def _safe_top_videos(
@@ -726,6 +764,13 @@ def build_weekly_bundle(
         end_date=api_prior_end,
     )
 
+    _backfill_missing_meta(
+        [r["video_id"] for r in views_now[:_WEEKLY_TOP_N]]
+        + [r["video_id"] for r in minutes_now[:_WEEKLY_TOP_N]],
+        videos_meta,
+        bundle,
+    )
+
     retention_by_id = _retention_map(views_now, minutes_now)
     prior_views_rank = {
         r["video_id"]: idx for idx, r in enumerate(views_prior, start=1)
@@ -763,6 +808,10 @@ def build_weekly_bundle(
     period_prior = _safe_channel_totals(api_prior_start, api_prior_end, bundle)
     bundle["period"] = _period_with_wow(period_now, period_prior)
 
+    # Include videos published after the target week up to the day before the
+    # run (JST), so a Monday upload is not missed by a Wednesday run.
+    window_end = max(week_end, datetime.now(_JST).date() - timedelta(days=1))
+    bundle["meta"]["new_videos_window_end"] = window_end.isoformat()
     bundle["new_videos"] = _new_videos_in_week(
         videos_meta,
         week_start,
@@ -772,6 +821,7 @@ def build_weekly_bundle(
         api_start=api_start,
         api_end=api_end,
         bundle=bundle,
+        window_end=window_end,
     )
 
     return bundle
@@ -975,7 +1025,7 @@ def _hydrate_weekly_ranking(
                 "prior_status": prior_status,
                 "rank_delta": rank_delta,
                 "video_id": vid,
-                "title": info.get("title", ""),
+                "title": info.get("title") or f"（メタ情報なし: {vid}）",
                 "published_at": published_at_jst_display(
                     str(info.get("published_at_iso", "")),
                     str(info.get("published_at", "")),
@@ -999,33 +1049,58 @@ def _new_videos_in_week(
     api_start: str,
     api_end: str,
     bundle: dict[str, Any],
+    window_end: date | None = None,
 ) -> list[dict[str, Any]]:
-    """Videos published during the target JST week, with in-week performance.
+    """Videos published from the target JST week start through ``window_end``.
+
+    ``window_end`` (default ``week_end``) may extend past the week to the day
+    before the run; such rows get ``after_week=True`` and provisional metrics.
 
     Metrics prefer the weekly ``top_videos`` rows; IDs missing from that Top-N
     (e.g. outside maxResults=50) are fetched via ``video_period_metrics``.
     """
+    window_end = window_end or week_end
     views_by_id = {r["video_id"]: r for r in views_rows}
     new_ids: list[str] = []
+    after_week: set[str] = set()
     for vid, info in videos_meta.items():
         raw = info.get("published_at_iso") or info.get("published_at", "")
         published = published_instant_to_jst_date(str(raw))
-        if published is None or published < week_start or published > week_end:
+        if published is None or published < week_start or published > window_end:
             continue
         new_ids.append(vid)
+        if published > week_end:
+            after_week.add(vid)
 
-    missing = [vid for vid in new_ids if vid not in views_by_id]
-    for row in _safe_video_period_metrics(missing, api_start, api_end, bundle):
-        vid = row.get("video_id")
-        if vid:
-            views_by_id[vid] = row
-            if row.get("retention_pct") is not None:
-                retention_by_id.setdefault(vid, row["retention_pct"])
+    # In-week videos: week metrics (top_videos, else per-video query).
+    # Post-week videos: metrics from publish day to window_end (provisional).
+    missing = [
+        vid for vid in new_ids if vid not in views_by_id and vid not in after_week
+    ]
+    if missing:
+        for row in _safe_video_period_metrics(missing, api_start, api_end, bundle):
+            vid = row.get("video_id")
+            if vid:
+                views_by_id[vid] = row
+                if row.get("retention_pct") is not None:
+                    retention_by_id.setdefault(vid, row["retention_pct"])
+    if after_week:
+        late_rows = _safe_video_period_metrics(
+            sorted(after_week),
+            (week_end + timedelta(days=1)).isoformat(),
+            window_end.isoformat(),
+            bundle,
+        )
+        late_by_id = {r["video_id"]: r for r in late_rows if r.get("video_id")}
+    else:
+        late_by_id = {}
 
     rows: list[dict[str, Any]] = []
     for vid in new_ids:
         info = videos_meta.get(vid, {})
-        period = views_by_id.get(vid)
+        period = (
+            late_by_id.get(vid) if vid in after_week else views_by_id.get(vid)
+        )
         if period is None:
             # Fetch failed or zero-activity with no row returned.
             views_val, minutes_val, retention = 0, 0, None
@@ -1046,6 +1121,7 @@ def _new_videos_in_week(
                 "minutes": minutes_val,
                 "retention_pct": retention,
                 "engagement_pct": info.get("engagement_pct"),
+                "after_week": vid in after_week,
             }
         )
     rows.sort(key=lambda x: x["views"], reverse=True)

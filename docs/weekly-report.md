@@ -48,6 +48,8 @@ GitHub Actions（週次 cron / 手動 workflow_dispatch）
 - **YouTube Analytics API** の `startDate` / `endDate` は **Pacific Time（America/Los_Angeles）** で解釈される。実装では JST 週と同じカレンダー日付の **PT 月〜日 7 日間**を照会する（`jst_range_to_analytics_dates`）。JST 瞬間を PT に変換すると 8 日になり隣週と 1 日重なるため、日付の一致（7 日）を優先し、約 16〜17 時間の時差ずれは許容する。
 - **未確定データ**: Analytics は確定に最大 48〜72 時間かかる。定期実行を水曜にずらし、レポート先頭にも未確定の注記を出す。
 - **新規公開の当週判定と表の公開日表示**は Data API の `publishedAt`（UTC 瞬間）を JST 日付に変換して行う（UTC 日付の切り出しでは境界を誤る）。
+- **新規公開の対象期間**は集計週の月曜〜**実行前日（JST）**。集計週より後（例: 月曜公開で水曜実行）の動画も「※」付き・暫定値で載せ、翌週は通常の当週扱いで再掲される。
+- **Analytics にあるが動画一覧に無い動画**（直後公開・削除済み等）は `get_videos` で個別補完する。それでも取得できなければタイトルに「メタ情報なし: ID」と表示し、データ取得メモに警告を出す。
 - **新規公開の初動指標**は当週 `top_videos` に無い動画（Top50 外）でも `video_period_metrics`（`sort=-views`）で個別取得する。
 
 ---
