@@ -364,7 +364,7 @@ def _render_new_videos(bundle: dict[str, Any]) -> str:
     rows = bundle.get("new_videos") or []
     out = ["## 3. 新規公開動画の初動", ""]
     if not rows:
-        out.append("_当週に公開された動画はありません。_")
+        out.append("_集計対象期間に公開された動画はありません。_")
         out.append("")
         out.append("---")
         out.append("")
@@ -372,11 +372,23 @@ def _render_new_videos(bundle: dict[str, Any]) -> str:
 
     out.append("| 公開日 | 再生 | 維持率 | エンゲ% | タイトル |")
     out.append("|---|---:|---:|---:|---|")
+    has_late = False
     for r in rows:
+        late = bool(r.get("after_week"))
+        has_late = has_late or late
+        mark = "※" if late else ""
         out.append(
-            f"| {r.get('published_at', '')} | {_num(r.get('views'))} | "
+            f"| {r.get('published_at', '')}{mark} | {_num(r.get('views'))} | "
             f"{_pct(r.get('retention_pct'))} | {_pct(r.get('engagement_pct'), 2)} | "
             f"{_clean(r.get('title'))} |"
+        )
+    if has_late:
+        end = (bundle.get("meta") or {}).get("new_videos_window_end", "")
+        out.append("")
+        out.append(
+            "※ 集計週の翌日以降〜"
+            f"{end}（実行前日）に公開された動画。再生・維持率は公開日〜前日の暫定値で、"
+            "Analytics 未確定のため変動し得る。"
         )
     out.append("")
     out.append("---")

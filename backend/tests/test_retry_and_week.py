@@ -306,6 +306,72 @@ class BuilderWeeklyLogicTest(unittest.TestCase):
         # Display date is JST (Oct 5), not UTC stem (Oct 4).
         self.assertEqual(rows[0]["published_at"], "2026-10-05")
 
+    def test_new_videos_includes_post_week_until_window_end(self) -> None:
+        meta = {
+            "late": {
+                "title": "Late",
+                "published_at": "2026-10-11",
+                "published_at_iso": "2026-10-11T16:00:00Z",  # JST Oct 12 (Mon)
+                "duration_sec": 60,
+                "engagement_pct": 1.0,
+            },
+            "future": {
+                "title": "Future",
+                "published_at": "2026-10-13",
+                "published_at_iso": "2026-10-13T16:00:00Z",  # JST Oct 14
+                "duration_sec": 60,
+                "engagement_pct": 1.0,
+            },
+        }
+        bundle: dict = {"warnings": []}
+        fetched = [{"video_id": "late", "views": 5, "minutes": 1, "retention_pct": 40.0}]
+        with patch(
+            "app.report.builder._safe_video_period_metrics", return_value=fetched
+        ) as mock_fetch:
+            rows = builder._new_videos_in_week(
+                meta,
+                date(2026, 10, 5),
+                date(2026, 10, 11),
+                [],
+                {},
+                api_start="2026-10-05",
+                api_end="2026-10-11",
+                bundle=bundle,
+                window_end=date(2026, 10, 13),
+            )
+        self.assertEqual([r["video_id"] for r in rows], ["late"])
+        self.assertTrue(rows[0]["after_week"])
+        self.assertEqual(rows[0]["views"], 5)
+        mock_fetch.assert_called_once_with(
+            ["late"], "2026-10-12", "2026-10-13", bundle
+        )
+
+    def test_new_videos_window_end_only_for_latest_week(self) -> None:
+        # Wed 2026-10-14: latest completed week ends Sun 10-11 -> extend to Tue 10-13.
+        today = date(2026, 10, 14)
+        self.assertEqual(
+            builder._new_videos_window_end(date(2026, 10, 11), today),
+            date(2026, 10, 13),
+        )
+        # Manual re-run of an older week is not extended.
+        self.assertEqual(
+            builder._new_videos_window_end(date(2026, 10, 4), today),
+            date(2026, 10, 4),
+        )
+
+    def test_backfill_missing_meta(self) -> None:
+        meta: dict = {"known": {"title": "k"}}
+        bundle: dict = {"warnings": []}
+        with patch(
+            "app.report.builder.youtube_data_client.get_videos",
+            return_value=[
+                {"video_id": "x", "title": "X", "like_count": 1, "comment_count": 0, "view_count": 10}
+            ],
+        ):
+            builder._backfill_missing_meta(["known", "x", "gone"], meta, bundle)
+        self.assertEqual(meta["x"]["title"], "X")
+        self.assertIn("gone", bundle["warnings"][0])
+
     def test_new_videos_fetches_metrics_outside_top_videos(self) -> None:
         """New videos missing from top_videos still get real period metrics."""
         week_start, week_end = date(2026, 10, 5), date(2026, 10, 11)
